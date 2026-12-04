@@ -32,7 +32,10 @@
 
 #import "drivers/apple_embedded/godot_renderer.h"
 
+#include "modules/modules_enabled.gen.h"
+#if defined(MODULE_VISIONOS_XR_ENABLED)
 #import "modules/visionos_xr/visionos_definitions.h"
+#endif
 
 #import <CompositorServices/CompositorServices.h>
 

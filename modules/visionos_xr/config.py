@@ -1,5 +1,5 @@
 def can_build(env, platform):
-    return platform == "visionos" and not env["disable_xr"]
+    return platform == "visionos" and env["metal"] and not env["disable_xr"]
 
 
 def configure(env):

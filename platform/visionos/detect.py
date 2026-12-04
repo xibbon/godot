@@ -106,13 +106,16 @@ def configure(env: "SConsEnvironment"):
         env["APPLE_PLATFORM"] = "visionossimulator"
         env.Append(ASFLAGS=["-mtargetos=xros26.0-simulator"])
         env.Append(CCFLAGS=["-mtargetos=xros26.0-simulator"])
+        env.Append(LINKFLAGS=["-mtargetos=xros26.0-simulator"])
         env.Append(CPPDEFINES=["VISIONOS_SIMULATOR"])
         env.extra_suffix = ".simulator" + env.extra_suffix
     else:
         env["APPLE_PLATFORM"] = "visionos"
         env.Append(ASFLAGS=["-mtargetos=xros26.0"])
         env.Append(CCFLAGS=["-mtargetos=xros26.0"])
+        env.Append(LINKFLAGS=["-mtargetos=xros26.0"])
     detect_darwin_sdk_path(env["APPLE_PLATFORM"], env)
+    env.Append(LINKFLAGS=["-isysroot", "$APPLE_SDK_PATH"])
 
     env.Append(CCFLAGS=["-ffp-contract=off"])
 
@@ -151,8 +154,8 @@ def configure(env: "SConsEnvironment"):
         print_warning("The visionOS platform does not support the Vulkan rendering driver")
         env["vulkan"] = False
 
-    if env["metal"] and env["simulator"]:
-        print_warning("visionOS Simulator does not support the Metal rendering driver")
+    if env["metal"] and env["simulator"] and env["arch"] != "arm64":
+        print_warning("visionOS Simulator only supports Metal on arm64")
         env["metal"] = False
 
     if env["metal"]:

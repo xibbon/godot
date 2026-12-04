@@ -62,6 +62,7 @@
 #include "drivers/metal/rendering_shader_container_metal.h"
 
 #include <Metal/Metal.hpp>
+#include <TargetConditionals.h>
 #include <objc/message.h>
 #include <objc/objc.h>
 #include <objc/runtime.h>
@@ -110,9 +111,21 @@ static_assert(ENUM_MEMBERS_EQUAL(RDD::COMPARE_OP_ALWAYS, MTL::CompareFunctionAlw
 /*****************/
 
 RDD::BufferID RenderingDeviceDriverMetal::buffer_create(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, uint64_t p_frames_drawn) {
-	const uint64_t original_size = p_size;
+	// Uniform buffers are bound at an offset, which Metal requires to be aligned to
+	// minUniformBufferOffsetAlignment, so the allocation is padded to match.
+	uint64_t alignment = 16u;
+	if (p_usage.has_flag(BUFFER_USAGE_UNIFORM_BIT)) {
+		alignment = MAX(alignment, device_properties->limits.minUniformBufferOffsetAlignment);
+	}
 	if (p_usage.has_flag(BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
-		p_size = round_up_to_alignment(p_size, 16u) * _frame_count;
+		// Metal can require 256-byte offsets for shader buffer arguments.
+		alignment = MAX(alignment, 256u);
+	}
+
+	const uint64_t frame_stride = round_up_to_alignment(p_size, alignment);
+	p_size = frame_stride;
+	if (p_usage.has_flag(BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+		p_size = frame_stride * _frame_count;
 	}
 
 	MTL::ResourceOptions options = 0;
@@ -144,7 +157,7 @@ RDD::BufferID RenderingDeviceDriverMetal::buffer_create(uint64_t p_size, BitFiel
 		dyn_buffer->last_frame_mapped = p_frames_drawn - 1ul;
 #endif
 		dyn_buffer->set_frame_index(0u);
-		dyn_buffer->size_bytes = round_up_to_alignment(original_size, 16u);
+		dyn_buffer->size_bytes = frame_stride;
 	} else {
 		buf_info = VersatileResource::allocate<BufferInfo>(resources_allocator);
 	}
@@ -235,7 +248,11 @@ static const MTL::TextureType TEXTURE_TYPE[RDD::TEXTURE_TYPE_MAX] = {
 	MTL::TextureTypeCube,
 	MTL::TextureType1DArray,
 	MTL::TextureType2DArray,
+#if TARGET_OS_SIMULATOR
+	MTL::TextureType2DArray,
+#else
 	MTL::TextureTypeCubeArray,
+#endif
 };
 
 bool RenderingDeviceDriverMetal::is_valid_linear(const TextureFormat &p_format) const {
@@ -246,6 +263,26 @@ bool RenderingDeviceDriverMetal::is_valid_linear(const TextureFormat &p_format) 
 			&& p_format.mipmaps == 1 // Linear textures must have 1 mipmap level.
 			&& p_format.array_layers == 1 // Linear textures must have 1 array layer.
 			&& p_format.samples == TEXTURE_SAMPLES_1; // Linear textures must have 1 sample.
+}
+
+// Simulator Metal validation rejects a texture that carries both a non-identity swizzle
+// and shader-write usage:
+//
+//     Texture swizzling is not compatible with MTLTextureUsageShaderWrite
+//
+// The swizzle is dropped rather than the write usage. A texture that cannot be written
+// breaks any compute shader targeting it, whereas losing the swizzle only changes how its
+// channels are read back. Vulkan requires identity swizzle for storage images for the same
+// reason, so portable code already cannot rely on that combination.
+//
+// This applies equally to texture views, which inherit the usage of the texture they are
+// created from.
+_FORCE_INLINE_ static bool drop_swizzle_for_shader_write(bool p_shader_writable) {
+#if TARGET_OS_SIMULATOR
+	return p_shader_writable;
+#else
+	return false;
+#endif
 }
 
 RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p_format, const TextureView &p_view) {
@@ -265,7 +302,11 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 			p_format.texture_type == TEXTURE_TYPE_2D_ARRAY) {
 		desc->setArrayLength(p_format.array_layers);
 	} else if (p_format.texture_type == TEXTURE_TYPE_CUBE_ARRAY) {
+#if TARGET_OS_SIMULATOR
+		desc->setArrayLength(p_format.array_layers);
+#else
 		desc->setArrayLength(p_format.array_layers / 6);
+#endif
 	}
 
 	// TODO(sgc): Evaluate lossy texture support (perhaps as a project option?)
@@ -313,6 +354,9 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 	static MTL::TextureSwizzleChannels IDENTITY_SWIZZLE = MTL::TextureSwizzleChannels::Default();
 
 	bool no_swizzle = memcmp(&IDENTITY_SWIZZLE, &swizzle, sizeof(MTL::TextureSwizzleChannels)) == 0;
+	if (!no_swizzle && drop_swizzle_for_shader_write(p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT)) {
+		no_swizzle = true;
+	}
 	if (!no_swizzle) {
 		desc->setSwizzle(swizzle);
 	}
@@ -507,6 +551,9 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create_shared(TextureID p_ori
 #define SWIZZLE(C, CHAN) (p_view.swizzle_##C != TEXTURE_SWIZZLE_IDENTITY ? component_swizzle[p_view.swizzle_##C] : MTL::TextureSwizzle##CHAN)
 	MTL::TextureSwizzleChannels swizzle = MTL::TextureSwizzleChannels::Make(SWIZZLE(r, Red), SWIZZLE(g, Green), SWIZZLE(b, Blue), SWIZZLE(a, Alpha));
 #undef SWIZZLE
+	if (drop_swizzle_for_shader_write(src_texture->usage() & MTL::TextureUsageShaderWrite)) {
+		swizzle = MTL::TextureSwizzleChannels::Default();
+	}
 	MTL::Texture *obj = src_texture->newTextureView(format, src_texture->textureType(), NS::Range::Make(0, src_texture->mipmapLevelCount()), NS::Range::Make(0, slices), swizzle);
 	ERR_FAIL_NULL_V_MSG(obj, TextureID(), "Unable to create shared texture");
 
@@ -567,6 +614,9 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create_shared_from_slice(Text
 #define SWIZZLE(C, CHAN) (p_view.swizzle_##C != TEXTURE_SWIZZLE_IDENTITY ? component_swizzle[p_view.swizzle_##C] : MTL::TextureSwizzle##CHAN)
 	MTL::TextureSwizzleChannels swizzle = MTL::TextureSwizzleChannels::Make(SWIZZLE(r, Red), SWIZZLE(g, Green), SWIZZLE(b, Blue), SWIZZLE(a, Alpha));
 #undef SWIZZLE
+	if (drop_swizzle_for_shader_write(src_texture->usage() & MTL::TextureUsageShaderWrite)) {
+		swizzle = MTL::TextureSwizzleChannels::Default();
+	}
 	MTL::Texture *obj = src_texture->newTextureView(format, textureType, NS::Range::Make(p_mipmap, p_mipmaps), NS::Range::Make(p_layer, p_layers), swizzle);
 	ERR_FAIL_NULL_V_MSG(obj, TextureID(), "Unable to create shared texture");
 
@@ -3059,6 +3109,7 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t 
 		print_verbose("- Metal multiview not supported");
 	}
 
+#if !TARGET_OS_SIMULATOR
 	// The Metal renderer requires Apple4 family. This is 2017 era A11 chips and newer.
 	if (device_properties->features.highestFamily < MTL::GPUFamilyApple4) {
 		String error_string = vformat("Your Apple GPU does not support the following features, which are required to use Metal-based renderers in Godot:\n\n");
@@ -3075,6 +3126,7 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t 
 
 		return ERR_CANT_CREATE;
 	}
+#endif
 
 	return OK;
 }

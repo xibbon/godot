@@ -37,6 +37,8 @@
 #include "drivers/metal/rendering_shader_container_metal.h"
 #include "drivers/metal/sha256_digest.h"
 
+#include <TargetConditionals.h>
+
 #ifdef DEBUG_ENABLED
 #include "core/os/os.h"
 #endif
@@ -1146,7 +1148,10 @@ public:
 				r_last.fill_mode = fill_mode;
 			}
 			if (clip_mode != r_last.clip_mode) {
+#if !TARGET_OS_SIMULATOR
+				// Simulator devices do not implement depth clip mode.
 				p_enc->setDepthClipMode(clip_mode);
+#endif
 				r_last.clip_mode = clip_mode;
 			}
 			if (winding != r_last.winding) {

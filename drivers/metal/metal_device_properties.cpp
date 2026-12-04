@@ -54,7 +54,9 @@
 #include "drivers/metal/metal_utils.h"
 #include "servers/rendering/renderer_rd/effects/metal_fx.h"
 
+#if !defined(IOS_SIMULATOR)
 #include <MetalFX/MetalFX.hpp>
+#endif
 #include <spirv_cross.hpp>
 #include <spirv_msl.hpp>
 #include <unistd.h>
@@ -179,6 +181,7 @@ void MetalDeviceProperties::init_features(MTL::Device *p_device) {
 		features.use_argument_buffers = false;
 	}
 
+#if !defined(IOS_SIMULATOR)
 	if (__builtin_available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
 		features.metal_fx_spatial = MTLFX::SpatialScalerDescriptor::supportsDevice(p_device);
 #ifdef METAL_MFXTEMPORAL_ENABLED
@@ -187,6 +190,7 @@ void MetalDeviceProperties::init_features(MTL::Device *p_device) {
 		features.metal_fx_temporal = false;
 #endif
 	}
+#endif
 }
 
 void MetalDeviceProperties::init_limits(MTL::Device *p_device) {
@@ -324,14 +328,11 @@ void MetalDeviceProperties::init_limits(MTL::Device *p_device) {
 		limits.maxThreadGroupMemoryAllocation = 16352;
 	}
 
-#if TARGET_OS_IOS && !TARGET_OS_MACCATALYST
-	limits.minUniformBufferOffsetAlignment = 64;
-#endif
-
-#if TARGET_OS_OSX
-	// This is Apple Silicon specific.
-	limits.minUniformBufferOffsetAlignment = 16;
-#endif
+	// Metal constant buffer offsets passed to set{Vertex,Fragment}Buffer must be
+	// 256-byte aligned. Using that value everywhere keeps this correct on all Apple
+	// platforms; the previous per-platform values left it unset on visionOS, whose
+	// TargetConditionals match neither TARGET_OS_IOS nor TARGET_OS_OSX.
+	limits.minUniformBufferOffsetAlignment = 256;
 
 	limits.maxDrawIndexedIndexValue = std::numeric_limits<uint32_t>::max() - 1;
 
