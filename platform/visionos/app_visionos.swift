@@ -179,21 +179,32 @@ struct ContentStageConfiguration: CompositorLayerConfiguration {
 		configuration.depthFormat = .depth32Float_stencil8
 		configuration.colorFormat = .rgba16Float
 
-		let foveationEnabled = capabilities.supportsFoveation
-		configuration.isFoveationEnabled = foveationEnabled
+		let supportsFoveation = capabilities.supportsFoveation
+		let foveatedLayouts = capabilities.supportedLayouts(options: [.foveationEnabled])
+		let plainLayouts = capabilities.supportedLayouts(options: [])
 
-		let options: LayerRenderer.Capabilities.SupportedLayoutsOptions = foveationEnabled ? [.foveationEnabled] : []
-		let supportedLayouts = capabilities.supportedLayouts(options: options)
-		if (!supportedLayouts.contains(.layered)) {
-			fatalError("Only the .layered layout is supported by Godot's visionOS XR module.")
+		if supportsFoveation && foveatedLayouts.contains(.layered) {
+			configuration.layout = .layered
+			configuration.isFoveationEnabled = true
+		} else if plainLayouts.contains(.layered) {
+			configuration.layout = .layered
+			configuration.isFoveationEnabled = false
+		} else {
+			fatalError("Godot's visionOS XR module requires the .layered compositor layout (foveatedLayouts: \(foveatedLayouts), plainLayouts: \(plainLayouts)).")
 		}
-		configuration.layout = .layered
 
-		if GDTAppDelegateServiceVisionOS.isDynamicRenderQualityEnabled {
-			let maxRenderQuality = GDTAppDelegateServiceVisionOS.maxRenderQuality
+		let dynamicRenderQualityEnabled = GDTAppDelegateServiceVisionOS.isDynamicRenderQualityEnabled
+		let maxRenderQuality = GDTAppDelegateServiceVisionOS.maxRenderQuality
+		if configuration.isFoveationEnabled && dynamicRenderQualityEnabled {
 			Logger.godot.log("Enabled dynamic render quality (maxRenderQuality: \(maxRenderQuality))")
 			configuration.maxRenderQuality = .init(maxRenderQuality)
 		}
+
+		let isFoveationEnabled = configuration.isFoveationEnabled
+		let layoutDescription = String(describing: configuration.layout)
+		Logger.godot.log(
+			"CompositorLayer config: supportsFoveation=\(supportsFoveation) isFoveationEnabled=\(isFoveationEnabled) layout=\(layoutDescription) dynamicRenderQuality=\(dynamicRenderQualityEnabled) maxRenderQuality=\(maxRenderQuality)"
+		)
 	}
 }
 

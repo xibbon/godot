@@ -81,6 +81,7 @@ public:
 
 private:
 	bool initialized = false;
+	bool warned_windowed_xr_viewport = false;
 	XRInterface::TrackingStatus tracking_state;
 	float minimum_supported_near_plane = 0.0;
 
@@ -109,6 +110,8 @@ private:
 	} cs;
 
 	void set_head_pose_from_arkit();
+	void update_vrs_mode();
+	void warn_if_windowed_xr_viewport();
 
 	// Checks the ARKit authorizations asynchronously
 	// and updates the ARKit session if they changed.

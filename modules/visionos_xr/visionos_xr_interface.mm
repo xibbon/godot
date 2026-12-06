@@ -45,6 +45,8 @@
 #include "core/os/thread.h"
 #include "core/string/print_string.h"
 #include "drivers/metal/metal3_objects.h"
+#include "scene/main/scene_tree.h"
+#include "scene/main/window.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server.h" // ERR_NOT_ON_RENDER_THREAD_V
 #include "servers/rendering/rendering_server_globals.h"
@@ -207,6 +209,10 @@ bool VisionOSXRInterface::initialize() {
 	}
 
 	initialized = true;
+	warned_windowed_xr_viewport = false;
+
+	update_vrs_mode();
+	warn_if_windowed_xr_viewport();
 
 	print_verbose(String("VisionOSXRInterface initialized with:") + " compositorservices=" + (cs.enabled ? "yes" : "no") + " hands=" + (hands.enabled ? "yes" : "no") + " controllers=" + (controllers.enabled ? "yes" : "no"));
 
@@ -284,6 +290,7 @@ void VisionOSXRInterface::uninitialize() {
 		spatial_events.uninitialize(xr_server);
 
 		initialized = false;
+		warned_windowed_xr_viewport = false;
 	}
 
 	// equivalent to "ar_release(ar_session)" since automatic reference counting is enabled
@@ -334,6 +341,7 @@ void VisionOSXRInterface::update_layer_renderer(cp_layer_renderer_t p_layer_rend
 
 	float minimum_supported_near_plane = cp_layer_renderer_capabilities_supported_minimum_near_plane_distance(cs.layer_renderer_capabilities);
 	rendering_server->call_on_render_thread(callable_mp(&rt, &RenderThread::set_minimum_supported_near_plane).bind(minimum_supported_near_plane));
+	update_vrs_mode();
 }
 
 Dictionary VisionOSXRInterface::get_system_info() {
@@ -361,11 +369,45 @@ bool VisionOSXRInterface::set_play_area_mode(XRInterface::PlayAreaMode p_mode) {
 	return p_mode == XR_PLAY_AREA_ROOMSCALE;
 }
 
+void VisionOSXRInterface::update_vrs_mode() {
+	if (!cs.enabled || cs.layer_renderer == nullptr) {
+		return;
+	}
+	cp_layer_renderer_configuration_t config = cp_layer_renderer_get_configuration(cs.layer_renderer);
+	if (config == nullptr || !cp_layer_renderer_configuration_get_foveation_enabled(config)) {
+		return;
+	}
+	SceneTree *scene_tree = SceneTree::get_singleton();
+	Window *root = scene_tree != nullptr ? scene_tree->get_root() : nullptr;
+	if (root != nullptr && root->get_vrs_mode() != Viewport::VRS_XR) {
+		root->set_vrs_mode(Viewport::VRS_XR);
+		print_verbose("VisionOSXRInterface: enabled Viewport.VRS_XR to match foveated CompositorServices layer.");
+	}
+}
+
+void VisionOSXRInterface::warn_if_windowed_xr_viewport() {
+	if (cs.enabled || warned_windowed_xr_viewport) {
+		return;
+	}
+	SceneTree *scene_tree = SceneTree::get_singleton();
+	Window *root = scene_tree != nullptr ? scene_tree->get_root() : nullptr;
+	if (root != nullptr && root->is_using_xr()) {
+		warned_windowed_xr_viewport = true;
+		WARN_PRINT("VisionOSXRInterface: viewport.use_xr is enabled in a 2D window without a CompositorServices Immersive Space, so XR rendering cannot display (the window may remain on the splash screen). Set application/app_role to Immersive in the visionOS export preset to run in an Immersive Space.");
+	}
+}
+
 float VisionOSXRInterface::get_current_render_quality() {
+	// The editor reads property defaults (DocTools) on instances that have no
+	// layer renderer, so this must not reach CompositorServices with nullptr.
+	if (cs.layer_renderer == nullptr) {
+		return 0.0f;
+	}
 	return cp_layer_renderer_get_render_quality(cs.layer_renderer);
 }
 
 void VisionOSXRInterface::set_current_render_quality(float p_render_quality) {
+	ERR_FAIL_NULL_MSG(cs.layer_renderer, "Attempting to set current render quality without a CompositorServices layer renderer.");
 	ERR_FAIL_COND_MSG(!GDTAppDelegateServiceVisionOS.isDynamicRenderQualityEnabled, "Attempting to set current render quality but Dynamic Render Quality has not been enabled in Project Settings.");
 	float maxRenderQuality = GDTAppDelegateServiceVisionOS.maxRenderQuality;
 	ERR_FAIL_COND_MSG(p_render_quality > GDTAppDelegateServiceVisionOS.maxRenderQuality, vformat("Attempting to set a current render quality higher than the Max Render Quality configured in Project Settings (%f).", maxRenderQuality));
@@ -609,6 +651,7 @@ void VisionOSXRInterface::process() {
 	}
 
 	if (cs.enabled) {
+		update_vrs_mode();
 		cs.current_frame = cp_layer_renderer_query_next_frame(cs.layer_renderer);
 
 		ERR_FAIL_NULL_MSG(cs.current_frame, "Layer renderer unexpectedly returned a nil frame, the layer renderer has probably been invalidated and it hasn't been updated to a new one.");
@@ -618,6 +661,8 @@ void VisionOSXRInterface::process() {
 
 		rendering_server->call_on_render_thread(callable_mp(&rt, &RenderThread::set_current_frame).bind((uint64_t)cs.current_frame));
 		rendering_server->call_on_render_thread(callable_mp(&rt, &RenderThread::start_frame_update));
+	} else {
+		warn_if_windowed_xr_viewport();
 	}
 
 	if (hands.active() || controllers.active()) {
@@ -1134,8 +1179,19 @@ RID VisionOSXRInterface::RenderThread::get_vrs_texture() {
 
 	ERR_FAIL_NULL_V_MSG(current_drawable, RID(), "Current drawable is nil, pre_render() has probably not been called.");
 	size_t count = cp_drawable_get_rasterization_rate_map_count(current_drawable);
-	ERR_FAIL_COND_V_MSG(count == 0, RID(), "No rasterizationRateMaps found.");
-	id<MTLRasterizationRateMap> rasterization_rate_map = cp_drawable_get_rasterization_rate_map(current_drawable, 0);
+	id<MTLRasterizationRateMap> rasterization_rate_map = count > 0 ? cp_drawable_get_rasterization_rate_map(current_drawable, 0) : nil;
+	if (rasterization_rate_map == nil) {
+		if (current_rasterization_rate_map_id.is_valid()) {
+			rendering_device->free_rid(current_rasterization_rate_map_id);
+			current_rasterization_rate_map_id = RID();
+		}
+		current_rasterization_rate_map_source = 0;
+		// Without foveation (for example in the simulator or when foveation is
+		// disabled), Compositor Services supplies no rate map. This is a valid
+		// configuration, and the renderer continues without VRS when this returns
+		// an empty RID.
+		return RID();
+	}
 	const uint64_t rasterization_rate_map_source = (uint64_t)(__bridge void *)rasterization_rate_map;
 	if (current_rasterization_rate_map_id.is_valid() && current_rasterization_rate_map_source == rasterization_rate_map_source) {
 		return current_rasterization_rate_map_id;
